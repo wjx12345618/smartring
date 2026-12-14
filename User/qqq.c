@@ -1,21 +1,24 @@
 /**
   ******************************************************************************
   * @file    qqq.c
-  * @brief   野火指南者 STM32F103VET6 外部中断作业
+  * @brief   野火指南者 STM32F103VET6 外部中断 + 串口回显（只回最后一个字节）
   *          K1(PA0)  按一下：RGB 七色灯开始循环变色；再按一下：灯灭
   *          K2(PC13) 按一下：蜂鸣器常鸣；再按一下：蜂鸣器停止
+  *          USART1   串口发 "123"，只回应最后一个字符 "3"
   ******************************************************************************
   * 硬件连接（依据“野火_指南者原理图_2020-05-06.pdf”）：
   *   K1   -> PA0   按键一端接3V3，R4 4.7K下拉，所以按下为高电平
   *   K2   -> PC13  同上，按下为高电平
   *   RGB  -> PB5(R) / PB0(G) / PB1(B)，共阳极接3V3，低电平点亮
   *   BEEP -> PA8   NPN三极管Q4驱动，PA8输出高电平蜂鸣器响
+  *   USART1 -> PA9(TX) / PA10(RX)，板载 CH340G 转 USB，接电脑就是 COM 口
   ******************************************************************************
   * 实现思路：
-  *   1. K1、K2 配置为上升沿触发的外部中断（EXTI0 / EXTI15_10）
-  *   2. 中断服务函数里延时20ms消抖，确认仍为高电平后翻转对应状态
-  *   3. 主循环只负责七色灯的状态机：灯亮时每500ms换一种颜色
-  *   4. 蜂鸣器在中断里直接置位/复位PA8，主循环不参与
+  *   1. K1、K2 配成上升沿触发的外部中断（EXTI0 / EXTI15_10）
+  *   2. 中断里延时20ms消抖，确认仍为高电平再翻转状态
+  *   3. 主循环只跑七色灯状态机：灯亮时每500ms换一种颜色
+  *   4. 串口中断只保存最新收到的一个字节，后面的覆盖前面的
+  *   5. 主循环发现“20ms 内没有新字节”了，才把最后一个字节发回去
   ******************************************************************************
   */
 
@@ -45,6 +48,8 @@
 #define COLOR_PERIOD_MS 500u            /* 每种颜色保持的时间，单位ms */
 #define DEBOUNCE_MS     20u             /* 按键消抖时间，单位ms */
 #define COLOR_NUM       7u              /* 七种颜色 */
+#define UART_BAUDRATE   115200u         /* 串口波特率，和调试助手保持一致 */
+#define ECHO_GAP_MS     20u             /* 判定一串数据结束的空闲时间，单位ms */
 
 /* ------------------------------ 颜色定义 ------------------------------ */
 #define CLR_R           0x01u           /* 位为1表示该通道点亮 */
@@ -68,11 +73,15 @@ volatile uint8_t g_lamp_on     = 0u;    /* 0 = 灯灭，1 = 七色循环 */
 volatile uint8_t g_beep_on     = 0u;    /* 0 = 蜂鸣器停，1 = 常鸣 */
 volatile uint8_t g_color_index = 0u;    /* 当前颜色序号 0 ~ 6 */
 
+/* 串口回显：只用两个变量，后到的字节直接覆盖先到的 */
+static volatile uint8_t g_rx_char = 0u; /* 最新收到的一个字节 */
+static volatile uint8_t g_rx_new  = 0u; /* 1 = 有新字节待回显 */
+
 /* ------------------------------ 延时函数 ------------------------------ */
 /**
   * @brief  粗略毫秒延时（72MHz 主频）
   * @param  ms 延时长度，单位ms
-  * @note   用于中断消抖和主循环换色计时，不依赖 SysTick
+  * @note   用于中断消抖和主循环计时，不依赖 SysTick
   */
 void Delay_ms(uint32_t ms)
 {
@@ -84,6 +93,81 @@ void Delay_ms(uint32_t ms)
         {
         }
     }
+}
+
+/* ------------------------------ 串口发送 ------------------------------ */
+/**
+  * @brief  串口发一个字节（查询方式，等 TXE 置位）
+  * @param  ch 要发送的字节
+  */
+static void USART1_SendByte(uint8_t ch)
+{
+    while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET)
+    {
+    }
+    USART_SendData(USART1, (uint16_t)ch);
+}
+
+/**
+  * @brief  串口发一个字符串
+  * @param  str 以 0 结尾的字符串
+  */
+static void USART1_SendString(const char *str)
+{
+    while (*str != '\0')
+    {
+        USART1_SendByte((uint8_t)(*str));
+        str++;
+    }
+
+    while (USART_GetFlagStatus(USART1, USART_FLAG_TC) == RESET)
+    {
+    }
+}
+
+/* ------------------------------ 串口初始化 ------------------------------ */
+/**
+  * @brief  USART1 初始化：115200 / 8位 / 无校验 / 1位停止位，开接收中断
+  * @note   PA9 = TX（复用推挽），PA10 = RX（浮空输入）
+  */
+static void USART1_Config(void)
+{
+    GPIO_InitTypeDef  GPIO_InitStructure;
+    USART_InitTypeDef USART_InitStructure;
+    NVIC_InitTypeDef  NVIC_InitStructure;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_USART1, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+
+    /* PA9 复用推挽输出 */
+    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_9;
+    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+
+    /* PA10 浮空输入 */
+    GPIO_InitStructure.GPIO_Pin  = GPIO_Pin_10;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+
+    USART_InitStructure.USART_BaudRate            = UART_BAUDRATE;
+    USART_InitStructure.USART_WordLength          = USART_WordLength_8b;
+    USART_InitStructure.USART_StopBits            = USART_StopBits_1;
+    USART_InitStructure.USART_Parity              = USART_Parity_No;
+    USART_InitStructure.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
+    USART_InitStructure.USART_Mode                = USART_Mode_Rx | USART_Mode_Tx;
+    USART_Init(USART1, &USART_InitStructure);
+
+    /* 打开接收非空中断 */
+    USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);
+
+    NVIC_InitStructure.NVIC_IRQChannel                   = USART1_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0u;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 0u;
+    NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+
+    USART_Cmd(USART1, ENABLE);
 }
 
 /* ------------------------------ RGB 显示 ------------------------------ */
@@ -213,10 +297,12 @@ void EXTI0_IRQHandler(void)
             {
                 g_color_index = 0u;     /* 每次点亮都从红色开始 */
                 g_lamp_on     = 1u;
+                USART1_SendString("[K1] RGB lamp ON\r\n");
             }
             else
             {
                 g_lamp_on = 0u;
+                USART1_SendString("[K1] RGB lamp OFF\r\n");
             }
         }
 
@@ -243,16 +329,66 @@ void EXTI15_10_IRQHandler(void)
             {
                 g_beep_on = 1u;
                 BEEP_Set(1u);
+                USART1_SendString("[K2] BEEP ON\r\n");
             }
             else
             {
                 g_beep_on = 0u;
                 BEEP_Set(0u);
+                USART1_SendString("[K2] BEEP OFF\r\n");
             }
         }
 
         EXTI_ClearITPendingBit(KEY2_EXTI_LINE);
     }
+}
+
+/**
+  * @brief  USART1 中断：只保存最新一个字节
+  * @note   后面的字节直接覆盖前面的，所以发 "123" 最终只留下 "3"
+  */
+void USART1_IRQHandler(void)
+{
+    if (USART_GetITStatus(USART1, USART_IT_RXNE) != RESET)
+    {
+        g_rx_char = (uint8_t)USART_ReceiveData(USART1);
+        g_rx_new  = 1u;
+    }
+    else if (USART_GetFlagStatus(USART1, USART_FLAG_ORE) != RESET)
+    {
+        (void)USART_ReceiveData(USART1);    /* 溢出：读 DR 清标志 */
+    }
+}
+
+/* ------------------------------ 串口回显 ------------------------------ */
+/**
+  * @brief  回显任务：只回一串数据里的最后一个字节
+  * @note   收到字节后等 ECHO_GAP_MS 毫秒，期间没有新字节才发送；
+  *         所以连续发 "123" 只会回应 "3"，前面的 1、2 直接丢掉
+  */
+static void Echo_Task(void)
+{
+    uint16_t idle;
+
+    if (g_rx_new == 0u)
+    {
+        return;
+    }
+
+    g_rx_new = 0u;                          /* 先清标志，再看后面还有没有新字节 */
+
+    for (idle = 0u; idle < ECHO_GAP_MS; idle++)
+    {
+        Delay_ms(1u);
+
+        if (g_rx_new != 0u)
+        {
+            g_rx_new = 0u;                  /* 又来新字节，重新开始计时 */
+            idle     = 0u;
+        }
+    }
+
+    USART1_SendByte(g_rx_char);             /* 只发最后一个字节 */
 }
 
 /* -------------------------------- 主函数 -------------------------------- */
@@ -263,12 +399,17 @@ int main(void)
 
     GPIO_Config();
     EXTI_Config();
+    USART1_Config();
 
     RGB_Show(0u);           /* 上电：灯灭 */
     BEEP_Set(0u);           /* 上电：蜂鸣器不响 */
 
+    USART1_SendString("\r\n[STM32F103] echo last byte only, 115200 8-N-1\r\n");
+
     while (1)
     {
+        Echo_Task();            /* 串口：只回最后一个字节 */
+
         /* 灯灭时什么也不做，等待 K1 中断把 g_lamp_on 置 1 */
         if (g_lamp_on == 0u)
         {
@@ -311,10 +452,9 @@ int main(void)
 }
 
 /* --------------------------------- 说明 ---------------------------------
- * 1. 改换色速度：修改 COLOR_PERIOD_MS，数值越小闪得越快
- * 2. 改颜色顺序：调整 ColorTable 中 7 个元素的排列即可
- * 3. 按键为“高电平有效”（原理图：4.7K 下拉 + 按键接 3V3），
- *    所以 EXTI 触发方式必须是 EXTI_Trigger_Rising，不能写成下降沿
- * 4. 蜂鸣器为 NPN 驱动（PA8 高电平响），不要照抄网上 PNP 低电平响的代码
- * 5. 若要把蜂鸣器改成“滴-滴”断续声，可在主循环里用软件定时翻转 PA8
+ * 1. 串口发 "123"：先到的 1、2 被后面的字节覆盖，20ms 内没有新数据后只回 "3"
+ * 2. 想改判定时间：修改 ECHO_GAP_MS，数值越大越迟钝（逐字敲也会合并成一个）
+ * 3. 按键为高电平有效（4.7K 下拉 + 按键接 3V3），EXTI 必须用上升沿
+ * 4. 蜂鸣器为 NPN 驱动，PA8 高电平响，别照抄 PNP 低电平响的代码
+ * 5. 调试助手：COM 口 + 115200 + 8 + N + 1，ASCII 显示，不要勾 HEX 发送
  * ------------------------------------------------------------------------ */
