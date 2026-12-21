@@ -69,3 +69,6 @@ ehthumbs.db
 # FreeRTOS 官方原始参考包（本地保留，不入库）
 FreeRTOSv9.0.0/
 FreeRTOSv9.0.0.zip
+
+# emWin (MDK-Middleware) Pack 分发物（头文件+预编译库），本地从 Keil 目录复制，不入库
+LCD_Demo/emWin/
