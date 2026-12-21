@@ -27,6 +27,7 @@
 
 #include "stm32f10x.h"
 #include "GUI.h"
+#include "xpt2046.h"
 
 /* ------------------------------ 引脚定义 ------------------------------ */
 #define RGB_PORT        GPIOB
@@ -90,6 +91,11 @@ static uint32_t last_color_ms = 0u;
 
 static uint8_t  beep_on = 0u;
 static uint8_t  bg_idx  = 0u;
+
+static uint16_t g_tp_x = 0u;
+static uint16_t g_tp_y = 0u;
+static uint8_t  g_tp_down = 0u;
+static uint8_t  g_tp_last = 0u;
 
 /* ------------------------------ 延时 --------------------------------- */
 static void Delay_us(uint32_t us)
@@ -336,6 +342,7 @@ static uint8_t DHT11_Read(uint8_t * humi, uint8_t * temp)
     GPIO_SetBits(DHT11_PORT, DHT11_PIN);
     Delay_us(30u);
     DHT11_ModeIn();
+    TP_Init();
 
     timeout = 100000u;
     while (GPIO_ReadInputDataBit(DHT11_PORT, DHT11_PIN) == 1u)
@@ -403,6 +410,11 @@ static void GUI_DrawScreen(void)
     GUI_DispDec(ss, 2);
 
     GUI_DispStringAt("K1: back color", 20, 200);
+
+    GUI_DispStringAt("Touch:", 20, 240);
+    GUI_DispDec(g_tp_x, 3);
+    GUI_DispChar(',');
+    GUI_DispDec(g_tp_y, 3);
 }
 
 /* ------------------------------ 主程序 ----------------------------- */
@@ -492,6 +504,15 @@ int main(void)
             bg_idx++;
             if (bg_idx >= BG_NUM) { bg_idx = 0u; }
         }
+
+        /* ---------- 触摸屏：按下边沿切换背景色 ---------- */
+        g_tp_down = TP_GetPoint(&g_tp_x, &g_tp_y);
+        if (g_tp_down != 0u && g_tp_last == 0u)
+        {
+            bg_idx++;
+            if (bg_idx >= BG_NUM) { bg_idx = 0u; }
+        }
+        g_tp_last = g_tp_down;
 
         /* ---------- 周期刷新屏幕 ---------- */
         if ((millis() - last_gui_ms) >= GUI_REDRAW_MS)

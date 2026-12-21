@@ -12,7 +12,7 @@
   *          16 位数据线：
   *            D0=PD14 D1=PD15 D2=PD0  D3=PD1  D4=PE7  D5=PE8  D6=PE9  D7=PE10
   *            D8=PE11 D9=PE12 D10=PE13 D11=PE14 D12=PE15 D13=PD8 D14=PD9 D15=PD10
-  *          控制：RD=PD4 WR=PD5 BL=PD12 RST=PE0
+  *          控制：RD=PD4 WR=PD5 BL=PD12 RST=PE1
   ******************************************************************************
   */
 
@@ -69,9 +69,9 @@ static void LCD_GPIO_Init(void)
                   GPIO_Pin_15;
     GPIO_Init(GPIOE, &gi);
 
-    /* RST = PE0 推挽输出 */
+    /* RST = PE1 推挽输出 */
     gi.GPIO_Mode = GPIO_Mode_Out_PP;
-    gi.GPIO_Pin  = GPIO_Pin_0;
+    gi.GPIO_Pin  = GPIO_Pin_1;
     GPIO_Init(GPIOE, &gi);
 
     /* BL = PD12 推挽输出 */
@@ -79,9 +79,9 @@ static void LCD_GPIO_Init(void)
     GPIO_Init(GPIOD, &gi);
 
     /* 硬件复位 LCD */
-    GPIO_ResetBits(GPIOE, GPIO_Pin_0);
+    GPIO_ResetBits(GPIOE, GPIO_Pin_1);
     LCD_Delay_ms(10u);
-    GPIO_SetBits(GPIOE, GPIO_Pin_0);
+    GPIO_SetBits(GPIOE, GPIO_Pin_1);
     LCD_Delay_ms(10u);
 
     /* 背光打开 */
